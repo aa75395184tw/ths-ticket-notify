@@ -75,6 +75,15 @@ CONFIG = {
     "NOTIFY_KEYWORDS": ["加開"],
 
     # --- 狀態存檔位置（記錄上次抓到的內容，重開程式不會重複通知） ---
+    # --- 狀態儲存位置 ---
+    # 優先用 GitHub Gist 存狀態（跨執行環境共用，不會有 git push 衝突）。
+    # 如果沒設定 THSR_GIST_TOKEN / THSR_GIST_ID，會自動退回存在本機檔案，
+    # 方便你在自己電腦上測試，不用特地申請 Gist。
+    "GIST_TOKEN": os.environ.get("THSR_GIST_TOKEN", ""),
+    "GIST_ID": os.environ.get("THSR_GIST_ID", ""),
+    "GIST_FILENAME": "thsr_watcher_state.json",
+
+    # 本機測試時的備用存檔位置（沒設定 Gist 才會用到）
     "STATE_FILE": "thsr_watcher_state.json",
 
     # --- 對外偽裝成一般瀏覽器，降低被擋機率 ---
@@ -141,20 +150,69 @@ def now_tw() -> datetime:
 # 核心邏輯
 # ======================================================================
 
-def load_state(path: str) -> dict:
-    p = Path(path)
+def load_state() -> dict:
+    token = CONFIG.get("GIST_TOKEN")
+    gist_id = CONFIG.get("GIST_ID")
+
+    if token and gist_id:
+        try:
+            r = requests.get(
+                f"https://api.github.com/gists/{gist_id}",
+                headers={
+                    "Authorization": f"token {token}",
+                    "Accept": "application/vnd.github+json",
+                },
+                timeout=CONFIG["REQUEST_TIMEOUT"],
+            )
+            r.raise_for_status()
+            data = r.json()
+            filename = CONFIG.get("GIST_FILENAME", "thsr_watcher_state.json")
+            file_info = data.get("files", {}).get(filename)
+            if not file_info:
+                log.warning("Gist 裡找不到檔案「%s」，視為全新開始", filename)
+                return {}
+            content = file_info.get("content", "")
+            return json.loads(content) if content.strip() else {}
+        except Exception as e:
+            log.error("從 Gist 讀取狀態失敗，這次視為全新開始：%s", e)
+            return {}
+
+    # 沒設定 Gist，退回讀本機檔案（方便本機測試）
+    p = Path(CONFIG["STATE_FILE"])
     if p.exists():
         try:
             return json.loads(p.read_text(encoding="utf-8"))
         except Exception as e:
-            log.warning("讀取狀態檔失敗，將視為全新開始：%s", e)
+            log.warning("讀取本機狀態檔失敗，將視為全新開始：%s", e)
     return {}
 
 
-def save_state(path: str, state: dict) -> None:
-    Path(path).write_text(
-        json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
+def save_state(state: dict) -> None:
+    token = CONFIG.get("GIST_TOKEN")
+    gist_id = CONFIG.get("GIST_ID")
+    payload = json.dumps(state, ensure_ascii=False, indent=2)
+
+    if token and gist_id:
+        filename = CONFIG.get("GIST_FILENAME", "thsr_watcher_state.json")
+        try:
+            r = requests.patch(
+                f"https://api.github.com/gists/{gist_id}",
+                headers={
+                    "Authorization": f"token {token}",
+                    "Accept": "application/vnd.github+json",
+                },
+                json={"files": {filename: {"content": payload}}},
+                timeout=CONFIG["REQUEST_TIMEOUT"],
+            )
+            r.raise_for_status()
+            log.info("狀態已同步到 Gist")
+            return
+        except Exception as e:
+            log.error("寫入 Gist 失敗，這次的狀態可能不會保存：%s", e)
+            return
+
+    # 沒設定 Gist，退回寫本機檔案（方便本機測試）
+    Path(CONFIG["STATE_FILE"]).write_text(payload, encoding="utf-8")
 
 
 def fetch_page_text(url: str, pw_page) -> str:
@@ -513,11 +571,11 @@ def main():
     )
     args = parser.parse_args()
 
-    state = load_state(CONFIG["STATE_FILE"])
+    state = load_state()
 
     if args.once:
         state = check_once(state)
-        save_state(CONFIG["STATE_FILE"], state)
+        save_state(state)
         return
 
     log.info(
@@ -527,11 +585,11 @@ def main():
     try:
         while True:
             state = check_once(state)
-            save_state(CONFIG["STATE_FILE"], state)
+            save_state(state)
             time.sleep(CONFIG["CHECK_INTERVAL_SECONDS"])
     except KeyboardInterrupt:
         log.info("收到中斷指令，結束程式")
-        save_state(CONFIG["STATE_FILE"], state)
+        save_state(state)
         sys.exit(0)
 
 
