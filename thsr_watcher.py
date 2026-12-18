@@ -109,14 +109,7 @@ CONFIG = {
     #   remind_days_before - 開賣前幾天提醒你，可以填多個，0 代表「開賣當天」也提醒
     #
     # 下面先放一組範例（日期是隨便寫的，請務必改成官方公告的正確日期後再使用！）
-    "HOLIDAY_TICKET_OPENINGS": [
-        {
-            "name": "範例：2027年春節疏運",
-            "open_date": "2026-12-25",
-            "open_time": "07:00",
-            "remind_days_before": [3, 1, 0],
-        },
-    ],
+    "HOLIDAY_TICKET_OPENINGS": [],
 
     # --- 自動從「疏運日程表」頁面解析出來的假期日期，要提前幾天提醒 ---
     # （不用手動填假期進 HOLIDAY_TICKET_OPENINGS 了，只要那個表格格式沒大改，
@@ -237,6 +230,25 @@ def fetch_page_text(url: str, pw_page) -> str:
     return result
 
 
+def fetch_table_lines(pw_page) -> str:
+    """把頁面上「所有」表格列（含被年份分頁/折疊隱藏的）用 textContent 抓出來，
+    每列的儲存格以 Tab 串接。inner_text 只抓得到目前看得見的內容，
+    高鐵疏運日程表改成分年份（2026年/2027年）後，隱藏的年份就會漏掉。"""
+    try:
+        rows = pw_page.evaluate(
+            """() => Array.from(document.querySelectorAll('tr')).map(tr =>
+                Array.from(tr.querySelectorAll('th,td'))
+                    .map(c => (c.textContent || '').replace(/\\s+/g, ' ').trim())
+                    .join('\\t'))"""
+        )
+    except Exception as e:
+        log.warning("擷取表格列失敗：%s", e)
+        return ""
+    rows = [r for r in rows if r.strip()]
+    log.info("[debug] 以 DOM 擷取到 %d 列表格內容", len(rows))
+    return "\n".join(rows)
+
+
 def text_hash(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
@@ -302,20 +314,25 @@ def parse_holiday_schedule(text: str) -> list:
     但既有的「頁面內容變動偵測」通知仍會照常運作，讓你自己回來看發生什麼事。
     """
     line_re = re.compile(
-        r"(?P<name>[^\t\d]{1,20}?)\t+"
+        r"(?P<name>[^\t]{1,20}?)\t+"
         r"(?P<start>\d{4}/\d{2}/\d{2})\D{0,10}"
         r"(?P<end>\d{4}/\d{2}/\d{2})\D{0,10}\t+"
         r"(?P<presale>\d{4}/\d{2}/\d{2})"
     )
 
     results = []
+    seen = set()
     for raw_line in text.splitlines():
-        line = raw_line.strip("\n\r")
-        m = line_re.search(line)
+        line = raw_line.strip()
+        m = line_re.match(line)
         if m:
+            key = (m.group("name").strip(), m.group("presale"))
+            if key in seen:
+                continue
+            seen.add(key)
             results.append(
                 {
-                    "name": m.group("name"),
+                    "name": m.group("name").strip(),
                     "period_start": m.group("start"),
                     "period_end": m.group("end"),
                     "presale_date": m.group("presale"),
@@ -457,13 +474,14 @@ def check_once(state: dict) -> dict:
         for name, url in CONFIG["URLS"].items():
             try:
                 text = fetch_page_text(url, pw_page)
+                table_text = fetch_table_lines(pw_page) if name == "疏運日程表" else ""
             except Exception as e:
                 log.error("抓取「%s」失敗：%s", name, e)
                 continue
 
             # 如果是「疏運日程表」頁面，順便自動解析裡面的假期日期
             if name == "疏運日程表":
-                parsed = parse_holiday_schedule(text)
+                parsed = parse_holiday_schedule(text + "\n" + table_text)
                 if parsed:
                     state["auto_holiday_schedule"] = parsed
                     log.info(
